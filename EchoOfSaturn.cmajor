@@ -1,0 +1,510 @@
+/**
+ * Echo of Saturn
+ * SEGA Saturn SCSP DSP (Yamaha YMF292-F) Emulator
+ * Ported to Cmajor
+ */
+processor EchoOfSaturn [[ main ]]
+{
+    input stream float<2> in;
+    output stream float<2> out;
+
+    // --- SCSP DSP Control Surface Parameters ---
+    input event float effectMode  [[ name: "Effect Mode",        min: 0.0,   max: 3.0,   init: 0.0,  step: 1.0,  text: "Hall Reverb|Stereo Chorus/FLG|Ping-Pong Echo|Early Reflections" ]];
+    input event float rblSize     [[ name: "DRAM Buffer (RBL)",  min: 0.0,   max: 3.0,   init: 1.0,  step: 1.0,  text: "8K (185 ms)|16K (371 ms)|32K (743 ms)|64K (1486 ms)" ]];
+    input event float decay       [[ name: "Decay / Feedback",   min: 0.0,   max: 98.0,  init: 68.0, step: 0.5,  unit: "%" ]];
+    input event float hfDamp      [[ name: "HF Damping",         min: 0.0,   max: 100.0, init: 45.0, step: 0.5,  unit: "%" ]];
+    input event float modRate     [[ name: "Modulation Rate",    min: 0.05,  max: 8.0,   init: 0.45, step: 0.01, unit: "Hz" ]];
+    input event float modDepth    [[ name: "Modulation Depth",   min: 0.0,   max: 100.0, init: 30.0, step: 0.5,  unit: "%" ]];
+    input event float quantMode   [[ name: "DRAM Quantization",  min: 0.0,   max: 2.0,   init: 0.0,  step: 1.0,  text: "16-bit Pseudo-Float|Raw 16-bit Linear|Clean 24-bit Bypass" ]];
+    input event float inputDrive  [[ name: "Input Drive (MIXS)", min: -12.0, max: 12.0,  init: 0.0,  step: 0.1,  unit: "dB" ]];
+    input event float dryWet      [[ name: "Dry / Wet (EFSDL)",  min: 0.0,   max: 100.0, init: 45.0, step: 0.5,  unit: "%" ]];
+
+    // --- Telemetry Outputs for UI ---
+    output event int activeExpOut;
+    output event bool clipOut;
+
+    // --- Hardware Constants ---
+    let INT24_MAX = 8388607.0f;
+    let INT24_MIN = -8388608.0f;
+    let INV_INT24 = 1.0f / 8388608.0f;
+    let TWO_PI    = 6.2831853f;
+    let MAX_DRAM  = 262144; // Supports up to 64K RBL at 176.4/192 kHz
+
+    // --- Parameter State ---
+    int progMode      = 0;
+    int rblSelect     = 1;
+    float targetDecay = 0.68f;
+    float targetDamp  = 0.45f;
+    float lfoRate     = 0.45f;
+    float targetDepth = 0.30f;
+    int qMode         = 0;
+    float targetDrive = 1.0f;
+    float targetWet   = 0.45f;
+
+    // --- Smoothed Parameters ---
+    float smDecay     = 0.68f;
+    float smDamp      = 0.45f;
+    float smDepth     = 0.30f;
+    float smDrive     = 1.0f;
+    float smWet       = 0.45f;
+    float smoothCoeff = 0.0015f;
+
+    // --- SCSP Register Files & External Sound RAM ---
+    float[128] TEMP;
+    float[32]  MEMS;
+    float[16]  MIXS;
+    float[16]  EFREG;
+    float[64]  COEF;
+    int[32]    MADRS;
+    float[262144] DRAM;
+
+    // --- Dedicated Filter States (isolated from circular TEMP buffer) ---
+    float hallLp0     = 0.0f;
+    float hallLp1     = 0.0f;
+    float hallLp2     = 0.0f;
+    float hallLp3     = 0.0f;
+    float chorusFltL  = 0.0f;
+    float chorusFltR  = 0.0f;
+    float echoFbL     = 0.0f;
+    float echoFbR     = 0.0f;
+    float erDampState = 0.0f;
+
+    int MDEC_CT      = 127;
+    int dramWritePtr = 0;
+    int rblLen       = 16384;
+    int rblMask      = 16383;
+    float srScale    = 1.0f;
+
+    float lfoPhase = 0.0f;
+    float Y_REG    = 0.0f;
+    int FRC_REG    = 0;
+
+    int lastExp          = 0;
+    bool clipFlag        = false;
+    int telemetryCounter = 0;
+
+    event effectMode (float v)  { progMode = int (floor (v + 0.5f)); }
+    event rblSize (float v)     { rblSelect = int (floor (v + 0.5f)); updateRBL(); }
+    event decay (float v)       { targetDecay = v * 0.01f; }
+    event hfDamp (float v)      { targetDamp = v * 0.01f; }
+    event modRate (float v)     { lfoRate = v; }
+    event modDepth (float v)    { targetDepth = v * 0.01f; }
+    event quantMode (float v)   { qMode = int (floor (v + 0.5f)); }
+    event inputDrive (float v)  { targetDrive = pow (10.0f, v / 20.0f); }
+    event dryWet (float v)      { targetWet = v * 0.01f; }
+
+    void init()
+    {
+        float fs = float (processor.frequency);
+        srScale = fs / 44100.0f;
+        smoothCoeff = 1.0f - exp (-1.0f / (0.015f * fs));
+        updateRBL();
+    }
+
+    void updateRBL()
+    {
+        int baseRbl = (rblSelect == 0) ? 8192 :
+                      (rblSelect == 1) ? 16384 :
+                      (rblSelect == 2) ? 32768 : 65536;
+
+        int scaledTarget = int (ceil (float (baseRbl) * srScale));
+        int len = 8192;
+        while (len < scaledTarget && len < MAX_DRAM)
+            len *= 2;
+
+        rblLen = len;
+        rblMask = len - 1;
+
+        float rblMult = (float (baseRbl) / 16384.0f) * srScale;
+
+        // Prime-number delay lengths for Hall Reverb FDN
+        MADRS[0] = int (floor (1487.0f * rblMult));
+        MADRS[1] = int (floor (1823.0f * rblMult));
+        MADRS[2] = int (floor (2213.0f * rblMult));
+        MADRS[3] = int (floor (2657.0f * rblMult));
+
+        // Multi-Tap Ping-Pong Echo rhythmic subdivisions
+        MADRS[4] = int (floor (2205.0f * rblMult));
+        MADRS[5] = int (floor (4410.0f * rblMult));
+        MADRS[6] = int (floor (6615.0f * rblMult));
+        MADRS[7] = int (floor (8820.0f * rblMult));
+
+        // 8-Tap Early Reflections cluster
+        MADRS[8]  = int (floor (211.0f * srScale));
+        MADRS[9]  = int (floor (337.0f * srScale));
+        MADRS[10] = int (floor (479.0f * srScale));
+        MADRS[11] = int (floor (643.0f * srScale));
+        MADRS[12] = int (floor (853.0f * srScale));
+        MADRS[13] = int (floor (1091.0f * srScale));
+        MADRS[14] = int (floor (1361.0f * srScale));
+        MADRS[15] = int (floor (1667.0f * srScale));
+    }
+
+    // 24-bit Signed Hard Saturation Clamping
+    float sat24 (float x)
+    {
+        if (x >= INT24_MAX)
+        {
+            clipFlag = true;
+            return INT24_MAX;
+        }
+        if (x <= INT24_MIN)
+        {
+            clipFlag = true;
+            return INT24_MIN;
+        }
+        return floor (x + 0.5f);
+    }
+
+    // Quantize floating-point [-1.0, 1.0) into 13-bit signed integer [-4096, 4095]
+    float quantCoef13 (float val)
+    {
+        float q = floor (val * 4096.0f);
+        return clamp (q, -4096.0f, 4095.0f);
+    }
+
+    // SCSP Multiply-Accumulate helper: (sample24 * coef13) >> 12
+    float scspMac (float sample24, float coef13)
+    {
+        return floor ((sample24 * coef13) * 0.000244140625f);
+    }
+
+    float tempRead (int offset)
+    {
+        return TEMP.at ((MDEC_CT + offset) & 127);
+    }
+
+    // Linearly interpolated TEMP tap read using SCSP FRC_REG fractional register
+    float tempReadInterp (float delaySamples)
+    {
+        int iPart = int (floor (delaySamples));
+        float fPart = delaySamples - float (iPart);
+        FRC_REG = int (floor (fPart * 4096.0f));
+        float s0 = tempRead (iPart);
+        float s1 = tempRead (iPart + 1);
+        return sat24 (s0 + (s1 - s0) * (float (FRC_REG) * 0.000244140625f));
+    }
+
+    void tempWrite (int offset, float val24)
+    {
+        TEMP.at ((MDEC_CT + offset) & 127) = sat24 (val24);
+    }
+
+    // 16-Bit SCSP Pseudo-Floating-Point Encoder (NOFL = 0)
+    int scspEncode16f (float sample24)
+    {
+        int s = int (sat24 (sample24));
+        int sign = (s < 0) ? 1 : 0;
+        int mag = (sign != 0) ? (-s - 1) : s;
+
+        int expVal = 0;
+        if (mag < 4194304) expVal += 1;
+        if (mag < 2097152) expVal += 1;
+        if (mag < 1048576) expVal += 1;
+        if (mag < 524288)  expVal += 1;
+        if (mag < 262144)  expVal += 1;
+        if (mag < 131072)  expVal += 1;
+        if (mag < 65536)   expVal += 1;
+        if (mag < 32768)   expVal += 1;
+        if (mag < 16384)   expVal += 1;
+        if (mag < 8192)    expVal += 1;
+        if (mag < 4096)    expVal += 1;
+
+        if (mag > 64)
+            lastExp = expVal;
+
+        int shift = 12 - expVal;
+        int mant = (mag >> shift) & 2047;
+
+        return (sign << 15) | ((expVal & 15) << 11) | mant;
+    }
+
+    // 16-Bit SCSP Pseudo-Floating-Point Decoder
+    float scspDecode16f (int packed16)
+    {
+        int sign = (packed16 >> 15) & 1;
+        int expVal = (packed16 >> 11) & 15;
+        if (expVal > 11) expVal = 11;
+        int mant = packed16 & 2047;
+
+        int shift = 12 - expVal;
+        int halfBit = (shift > 0) ? (1 << (shift - 1)) : 0;
+        int mag = (mant << shift) | halfBit;
+
+        int out24 = (sign != 0) ? (-mag - 1) : mag;
+        return sat24 (float (out24));
+    }
+
+    // External Sound RAM Read / Write Interface
+    void dramWrite (int addrOffset, float sample24)
+    {
+        int idx = (dramWritePtr + addrOffset) & rblMask;
+        float s = sat24 (sample24);
+
+        if (qMode == 0)
+        {
+            int packed = scspEncode16f (s);
+            DRAM.at (idx) = scspDecode16f (packed);
+        }
+        else if (qMode == 1)
+        {
+            int si = int (s);
+            DRAM.at (idx) = float ((si >> 8) << 8);
+        }
+        else
+        {
+            DRAM.at (idx) = s;
+        }
+    }
+
+    float dramRead (int addrOffset)
+    {
+        int idx = (dramWritePtr - addrOffset) & rblMask;
+        return DRAM.at (idx);
+    }
+
+    // Linearly interpolated DRAM tap read using SCSP FRC_REG fractional register
+    float dramReadInterp (float delaySamples)
+    {
+        int iPart = int (floor (delaySamples));
+        float fPart = delaySamples - float (iPart);
+        FRC_REG = int (floor (fPart * 4096.0f));
+        float s0 = dramRead (iPart);
+        float s1 = dramRead (iPart + 1);
+        return sat24 (s0 + (s1 - s0) * (float (FRC_REG) * 0.000244140625f));
+    }
+
+    void main()
+    {
+        float fs = float (processor.frequency);
+        float invFs = 1.0f / fs;
+
+        loop
+        {
+            // Smooth parameters to avoid zipper noise
+            smDecay += smoothCoeff * (targetDecay - smDecay);
+            smDamp  += smoothCoeff * (targetDamp  - smDamp);
+            smDepth += smoothCoeff * (targetDepth - smDepth);
+            smDrive += smoothCoeff * (targetDrive - smDrive);
+            smWet   += smoothCoeff * (targetWet   - smWet);
+
+            // Update hardware LFO phase
+            lfoPhase += lfoRate * invFs;
+            if (lfoPhase >= 1.0f)
+                lfoPhase -= 1.0f;
+
+            float sinLfo = sin (TWO_PI * lfoPhase);
+            Y_REG = sat24 (sinLfo * INT24_MAX);
+
+            // Step 0: Load Host Audio into MIXS[0..1]
+            float inLF = in[0] + 1.0e-15f;
+            float inRF = in[1] - 1.0e-15f;
+
+            MIXS[0] = sat24 (inLF * smDrive * INT24_MAX);
+            MIXS[1] = sat24 (inRF * smDrive * INT24_MAX);
+
+            EFREG[0] = 0.0f;
+            EFREG[1] = 0.0f;
+
+            if (progMode == 0)
+            {
+                // ============================================================
+                // MICROPROGRAM 0: SATURN HALL REVERB (4-TAP FDN + ALLPASS TANK)
+                // ============================================================
+                COEF[0] = quantCoef13 (0.618f);
+                COEF[1] = quantCoef13 (-0.618f);
+                COEF[2] = quantCoef13 (smDecay * 0.96f);
+                COEF[3] = quantCoef13 (1.0f - smDamp * 0.85f);
+                COEF[4] = quantCoef13 (smDamp * 0.85f);
+                COEF[5] = quantCoef13 (0.5f);
+
+                float ACC = floor (MIXS[0] * 0.5f) + floor (MIXS[1] * 0.5f);
+
+                // Stage A: 4 Series TEMP Circular Allpass Diffusers
+                float apD = tempRead (13);
+                float apIn = sat24 (ACC + scspMac (apD, COEF[0]));
+                tempWrite (0, apIn);
+                ACC = sat24 (apD + scspMac (apIn, COEF[1]));
+
+                apD = tempRead (31);
+                apIn = sat24 (ACC + scspMac (apD, COEF[0]));
+                tempWrite (14, apIn);
+                ACC = sat24 (apD + scspMac (apIn, COEF[1]));
+
+                apD = tempRead (57);
+                apIn = sat24 (ACC + scspMac (apD, COEF[0]));
+                tempWrite (32, apIn);
+                ACC = sat24 (apD + scspMac (apIn, COEF[1]));
+
+                apD = tempRead (91);
+                apIn = sat24 (ACC + scspMac (apD, COEF[0]));
+                tempWrite (58, apIn);
+                ACC = sat24 (apD + scspMac (apIn, COEF[1]));
+
+                float diffusedIn = ACC;
+
+                // Stage B: Read 4 Isolated Quadrant Prime DRAM Delay Lines
+                int qStep = rblLen >> 2;
+                float modSamples = sinLfo * smDepth * (14.0f * srScale);
+
+                MEMS[0] = dramReadInterp (float (MADRS[0]) + modSamples);
+                MEMS[1] = dramRead (-qStep + MADRS[1]);
+                MEMS[2] = dramReadInterp (float (-qStep * 2 + MADRS[2]) - modSamples);
+                MEMS[3] = dramRead (-qStep * 3 + MADRS[3]);
+
+                // Stage C: 1-Pole Lowpass Damping Filters (isolated state)
+                hallLp0 = sat24 (scspMac (MEMS[0], COEF[3]) + scspMac (hallLp0, COEF[4]));
+                hallLp1 = sat24 (scspMac (MEMS[1], COEF[3]) + scspMac (hallLp1, COEF[4]));
+                hallLp2 = sat24 (scspMac (MEMS[2], COEF[3]) + scspMac (hallLp2, COEF[4]));
+                hallLp3 = sat24 (scspMac (MEMS[3], COEF[3]) + scspMac (hallLp3, COEF[4]));
+
+                // Stage D: 4x4 Orthogonal Hadamard Feedback Matrix
+                float h0 = scspMac (hallLp0 + hallLp1 + hallLp2 + hallLp3, COEF[5]);
+                float h1 = scspMac (hallLp0 - hallLp1 + hallLp2 - hallLp3, COEF[5]);
+                float h2 = scspMac (hallLp0 + hallLp1 - hallLp2 - hallLp3, COEF[5]);
+                float h3 = scspMac (hallLp0 - hallLp1 - hallLp2 + hallLp3, COEF[5]);
+
+                dramWrite (0,         sat24 (diffusedIn + scspMac (h0, COEF[2])));
+                dramWrite (qStep,     sat24 (diffusedIn + scspMac (h1, COEF[2])));
+                dramWrite (qStep * 2, sat24 (diffusedIn + scspMac (h2, COEF[2])));
+                dramWrite (qStep * 3, sat24 (diffusedIn + scspMac (h3, COEF[2])));
+
+                EFREG[0] = sat24 (hallLp0 + hallLp2 - floor (hallLp1 * 0.5f));
+                EFREG[1] = sat24 (hallLp1 + hallLp3 - floor (hallLp0 * 0.5f));
+            }
+            else if (progMode == 1)
+            {
+                // ============================================================
+                // MICROPROGRAM 1: SCSP STEREO CHORUS / FLANGER
+                // ============================================================
+                COEF[0] = quantCoef13 (smDecay * 0.88f);
+                COEF[1] = quantCoef13 (1.0f - smDamp * 0.80f);
+                COEF[2] = quantCoef13 (smDamp * 0.80f);
+                COEF[3] = quantCoef13 (0.707f);
+
+                float baseDelay = ((rblSelect == 0) ? 65.0f : 480.0f) * srScale;
+                float modSwing  = ((rblSelect == 0) ? 55.0f : 320.0f) * srScale * smDepth;
+
+                float lfoNorm = Y_REG * INV_INT24;
+                float delayL = max (2.0f, baseDelay + lfoNorm * modSwing);
+                float delayR = max (2.0f, baseDelay - lfoNorm * modSwing);
+
+                int halfRbl = rblLen >> 1;
+                MEMS[0] = dramReadInterp (delayL);
+                MEMS[1] = dramReadInterp (delayR - float (halfRbl));
+
+                chorusFltL = sat24 (scspMac (MEMS[0], COEF[1]) + scspMac (chorusFltL, COEF[2]));
+                chorusFltR = sat24 (scspMac (MEMS[1], COEF[1]) + scspMac (chorusFltR, COEF[2]));
+
+                dramWrite (0,       sat24 (MIXS[0] + scspMac (chorusFltL, COEF[0])));
+                dramWrite (halfRbl, sat24 (MIXS[1] + scspMac (chorusFltR, COEF[0])));
+
+                EFREG[0] = sat24 (scspMac (chorusFltL, COEF[3]) + floor (MIXS[0] * 0.5f));
+                EFREG[1] = sat24 (scspMac (chorusFltR, COEF[3]) + floor (MIXS[1] * 0.5f));
+            }
+            else if (progMode == 2)
+            {
+                // ============================================================
+                // MICROPROGRAM 2: MULTI-TAP PING-PONG ECHO
+                // ============================================================
+                COEF[0] = quantCoef13 (smDecay * 0.94f);
+                COEF[1] = quantCoef13 (1.0f - smDamp * 0.88f);
+                COEF[2] = quantCoef13 (smDamp * 0.88f);
+                COEF[3] = quantCoef13 (0.85f);
+                COEF[4] = quantCoef13 (0.70f);
+                COEF[5] = quantCoef13 (0.55f);
+                COEF[6] = quantCoef13 (0.45f);
+
+                float drift = sinLfo * smDepth * (8.0f * srScale);
+                int halfRbl = rblLen >> 1;
+
+                MEMS[0] = dramReadInterp (float (MADRS[4]) + drift);
+                MEMS[1] = dramReadInterp (float (-halfRbl + MADRS[5]) - drift);
+                MEMS[2] = dramReadInterp (float (MADRS[6]) + drift);
+                MEMS[3] = dramReadInterp (float (-halfRbl + MADRS[7]) - drift);
+
+                float tapSumL = sat24 (scspMac (MEMS[0], COEF[3]) + scspMac (MEMS[2], COEF[5]));
+                float tapSumR = sat24 (scspMac (MEMS[1], COEF[4]) + scspMac (MEMS[3], COEF[6]));
+
+                echoFbL = sat24 (scspMac (MEMS[3], COEF[1]) + scspMac (echoFbL, COEF[2]));
+                echoFbR = sat24 (scspMac (MEMS[2], COEF[1]) + scspMac (echoFbR, COEF[2]));
+
+                dramWrite (0,       sat24 (MIXS[0] + scspMac (echoFbR, COEF[0])));
+                dramWrite (halfRbl, sat24 (MIXS[1] + scspMac (echoFbL, COEF[0])));
+
+                EFREG[0] = tapSumL;
+                EFREG[1] = tapSumR;
+            }
+            else
+            {
+                // ============================================================
+                // MICROPROGRAM 3: EARLY REFLECTIONS + DIFFUSER (STABLE)
+                // ============================================================
+                COEF[0] = quantCoef13 (smDecay * 0.65f);       // Bounded ER regeneration
+                COEF[1] = quantCoef13 (1.0f - smDamp * 0.85f); // LP input
+                COEF[2] = quantCoef13 (smDamp * 0.85f);        // LP feedback
+                COEF[3] = quantCoef13 (0.35f);                 // Tap sum scale
+                COEF[4] = quantCoef13 (0.55f);                 // Diffuser allpass coeff
+                COEF[5] = quantCoef13 (-0.55f);
+
+                float monoIn = floor (MIXS[0] * 0.5f) + floor (MIXS[1] * 0.5f);
+
+                // Read 8 prime-spaced early reflection taps from DRAM
+                MEMS[0] = dramRead (MADRS[8]);
+                MEMS[1] = dramRead (MADRS[9]);
+                MEMS[2] = dramRead (MADRS[10]);
+                MEMS[3] = dramRead (MADRS[11]);
+                MEMS[4] = dramRead (MADRS[12]);
+                MEMS[5] = dramRead (MADRS[13]);
+                MEMS[6] = dramRead (MADRS[14]);
+                MEMS[7] = dramRead (MADRS[15]);
+
+                float erL = sat24 (scspMac (MEMS[0] - MEMS[2] + MEMS[4] - MEMS[6], COEF[3]));
+                float erR = sat24 (scspMac (MEMS[1] - MEMS[3] + MEMS[5] - MEMS[7], COEF[3]));
+
+                // Gently modulated, fractionally interpolated TEMP allpass diffuser
+                float diffDelay = clamp ((24.0f + sinLfo * smDepth * 12.0f) * srScale, 2.0f, 120.0f);
+                float apD = tempReadInterp (diffDelay);
+                float erMono = floor (erL * 0.5f) + floor (erR * 0.5f);
+                float apIn = sat24 (erMono + scspMac (apD, COEF[4]));
+                tempWrite (0, apIn);
+                float diffused = sat24 (apD + scspMac (apIn, COEF[5]));
+
+                // 1-pole HF damping in dedicated state variable
+                erDampState = sat24 (scspMac (diffused, COEF[1]) + scspMac (erDampState, COEF[2]));
+
+                // Single bounded feedback loop into DRAM
+                dramWrite (0, sat24 (monoIn + scspMac (erDampState, COEF[0])));
+
+                EFREG[0] = sat24 (erL + floor (erDampState * 0.5f));
+                EFREG[1] = sat24 (erR - floor (erDampState * 0.5f));
+            }
+
+            // Advance hardware ring buffer & circular MDEC_CT counter
+            dramWritePtr = (dramWritePtr + 1) & rblMask;
+            MDEC_CT = (MDEC_CT - 1) & 127;
+
+            // EFSDL Output Mixer
+            float wetL = EFREG[0] * INV_INT24;
+            float wetR = EFREG[1] * INV_INT24;
+
+            float dryGain = 1.0f - smWet;
+            float wetGain = smWet;
+
+            out <- float<2> (inLF * dryGain + wetL * wetGain,
+                             inRF * dryGain + wetR * wetGain);
+
+            // Periodic UI telemetry (~30 Hz)
+            telemetryCounter += 1;
+            if (telemetryCounter >= 1470)
+            {
+                telemetryCounter = 0;
+                activeExpOut <- lastExp;
+                clipOut <- clipFlag;
+                clipFlag = false;
+            }
+
+            advance();
+        }
+    }
+}

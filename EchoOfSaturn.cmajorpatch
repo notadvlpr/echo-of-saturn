@@ -1,0 +1,17 @@
+{
+    "CmajorVersion": 1,
+    "ID": "com.custom.echoofsaturn",
+    "version": "1.0.0",
+    "name": "Echo of Saturn",
+    "description": "SEGA Saturn SCSP DSP (Yamaha YMF292-F) Emulator",
+    "category": "effect",
+    "manufacturer": "Custom",
+    "isInstrument": false,
+    "source": "EchoOfSaturn.cmajor",
+    "view": {
+        "src": "index.js",
+        "width": 920,
+        "height": 220,
+        "resizable": true
+    }
+}
